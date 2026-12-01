@@ -27,16 +27,25 @@ Scorers never configure Supabase. They only enter a team PIN.
 
 ### Unstick a test card on the league site
 
+Use **Clear this card** in the app (PIN session on that fixture). Do not delete rows by hand in SQL unless the app path is unavailable.
+
 ```sql
 select card_key, payload->>'homeName' as home, payload->>'awayName' as away, payload->>'status', updated_at
 from public.match_cards
 order by updated_at desc;
-
--- Then either run the delete RPC migration and use Clear this card in the app, or:
-delete from public.match_cards where card_key = 'DIV-WEEK-MI';
 ```
 
 `card_media` rows cascade-delete with the match card.
+
+### Sync upload outcomes (admin SQL editor)
+
+After `migrations/20261201070000_skittles_sync_hardening.sql` (already applied in production):
+
+```sql
+select * from skittles_sync_report(24);
+```
+
+Shows the last 24 hours of upsert/delete/media outcomes from `skittles_sync_log` (no PINs, no payloads). Not granted to anon.
 
 After step 3, scorers log out and back in on [skittlesscorer.vercel.app](https://skittlesscorer.vercel.app/) — phone sync banner should turn green.
 

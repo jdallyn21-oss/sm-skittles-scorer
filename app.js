@@ -1264,21 +1264,31 @@ function supabaseEnabled(){ return supabaseConfigured() && session && session.pi
 function supabaseRpcUrl(fn){
   return deploySupabase().url+'/rest/v1/rpc/'+fn;
 }
+const SB_RPC_TIMEOUT_MS = 20000; // a hung request on pub signal must not latch sbUi.flushing forever
 async function supabaseRpc(fn, body){
   const key=deploySupabase().anonKey;
-  const res=await fetch(supabaseRpcUrl(fn),{
-    method:'POST',
-    headers:{
-      'Content-Type':'application/json',
-      'Accept':'application/json',
-      'apikey':key,
-      'Authorization':'Bearer '+key
-    },
-    body:JSON.stringify(body||{}),
-    mode:'cors',
-    credentials:'omit',
-    cache:'no-store'
-  });
+  const ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+  const timer=ctl?setTimeout(()=>ctl.abort(), SB_RPC_TIMEOUT_MS):null;
+  let res;
+  try{
+    res=await fetch(supabaseRpcUrl(fn),{
+      method:'POST',
+      headers:{
+        'Content-Type':'application/json',
+        'Accept':'application/json',
+        'apikey':key,
+        'Authorization':'Bearer '+key
+      },
+      body:JSON.stringify(body||{}),
+      mode:'cors',
+      credentials:'omit',
+      cache:'no-store',
+      signal:ctl?ctl.signal:undefined
+    });
+  }catch(e){
+    const err=new Error(e&&e.name==='AbortError'?'Upload timed out — will retry':'No connection — will retry');
+    err.status=0; throw err;
+  }finally{ if(timer) clearTimeout(timer); }
   const text=await res.text().catch(()=> '');
   let data=null;
   try{ data=text?JSON.parse(text):null; }catch(e){ data={raw:text}; }
@@ -1323,6 +1333,12 @@ async function queueSupabaseCardUpsert(cardKey){
   const parts=cardParticipantKeys(c);
   const payload=Object.assign({}, c, {cloudDirty:undefined});
   delete payload.cloudDirty;
+  // Re-scoring after Clear: the upsert replaces the row, so a pending delete is obsolete
+  // (and would otherwise run after this upsert and wipe the new score).
+  try{
+    const del=await idbGet('sbQueue','delete::'+cardKey);
+    if(del && del.status==='pending'){ del.status='skipped'; del.lastError='superseded by new score'; await idbPut('sbQueue', del.id, del); }
+  }catch(e){}
   await enqueueSbJob('card::'+cardKey, 'upsert_card', {
     p_team_key:sessionTeamKey(),
     p_pin:session.pin,
@@ -1351,8 +1367,11 @@ async function flushSupabaseQueue(){
   sbUi.flushing=true;
   try{
     const all=await idbAll('sbQueue');
+    // Card rows first (media needs the row to exist), then media, then deletes.
+    // Without this, a card job re-dated by every persist sat behind an old media job forever.
+    const prio={upsert_card:0, upsert_media:1, delete_card:2};
     const pending=Object.values(all).filter(j=>j&&j.status==='pending')
-      .sort((a,b)=>(a.createdAt||'').localeCompare(b.createdAt||''));
+      .sort((a,b)=>((prio[a.kind]??1)-(prio[b.kind]??1)) || (a.createdAt||'').localeCompare(b.createdAt||''));
     for(const job of pending){
       try{
         // Drop any queued Quick Match / try-out jobs — they must never leave the phone
@@ -1372,25 +1391,51 @@ async function flushSupabaseQueue(){
         }
         const fn=job.kind==='upsert_media'?'skittles_upsert_media'
           :(job.kind==='delete_card'?'skittles_delete_card':'skittles_upsert_card');
+        const sentCreatedAt=job.createdAt;
         await supabaseRpc(fn, job.body);
-        job.status='sent';
-        job.sentAt=new Date().toISOString();
-        job.lastError=null;
-        sbUi.lastOk=job.sentAt;
+        const sentAt=new Date().toISOString();
+        sbUi.lastOk=sentAt;
         sbUi.lastErr=null;
+        // A newer edit may have re-queued this id while the request was in flight.
+        // Only mark sent / clean if the stored job is still the one we uploaded.
+        const latest=await idbGet('sbQueue', job.id).catch(()=>null);
+        if(latest && latest.createdAt && latest.createdAt!==sentCreatedAt) continue;
+        job.status='sent';
+        job.sentAt=sentAt;
+        job.lastError=null;
         await idbPut('sbQueue', job.id, job);
         if(job.kind==='upsert_card' && job.body&&job.body.p_card_key && cards[job.body.p_card_key]){
           cards[job.body.p_card_key].cloudDirty=false;
-          cards[job.body.p_card_key].cloudUpdatedAt=job.sentAt;
+          cards[job.body.p_card_key].cloudUpdatedAt=sentAt;
           await idbPut('cards', job.body.p_card_key, cards[job.body.p_card_key]);
         }
       }catch(err){
         job.lastError=(err&&err.message)?err.message:String(err);
-        await idbPut('sbQueue', job.id, job);
         sbUi.lastErr=job.lastError;
         const lower=String(job.lastError||'').toLowerCase();
-        if(lower.includes('invalid team or pin') || lower.includes('42501')) sbUi.setupNeeded=true;
-        break;
+        const st=err&&err.status||0;
+        // Don't overwrite a newer version of this job queued while we were waiting.
+        const latest=await idbGet('sbQueue', job.id).catch(()=>null);
+        if(latest && latest.createdAt && latest.createdAt!==job.createdAt){
+          if(!st || st>=500 || st===408 || st===429 || lower.includes('invalid team or pin')) break;
+          continue;
+        }
+        if(lower.includes('invalid team or pin')){
+          sbUi.setupNeeded=true;
+          await idbPut('sbQueue', job.id, job);
+          break;
+        }
+        // Network / timeout / server busy: keep it pending and stop this pass.
+        if(!st || st>=500 || st===408 || st===429){
+          await idbPut('sbQueue', job.id, job);
+          break;
+        }
+        // Any other 4xx will fail the same way every time — park it and keep going,
+        // so one bad job can never block the rest of the phone's queue.
+        job.status='failed';
+        job.failedAt=new Date().toISOString();
+        await idbPut('sbQueue', job.id, job);
+        continue;
       }
     }
   }catch(e){
@@ -1407,10 +1452,10 @@ async function applyRemoteCard(row){
   const key=row.card_key;
   const remote=row.payload;
   const local=cards[key];
-  const remoteTs=row.updated_at?Date.parse(row.updated_at):0;
-  const localTs=local&&local.cloudUpdatedAt?Date.parse(local.cloudUpdatedAt):0;
-  // Prefer remote unless local has unsynced edits newer than last cloud stamp
-  if(local && local.cloudDirty && localTs && remoteTs && localTs>remoteTs) return;
+  // Local has edits not yet uploaded: keep them; the queue will push them up.
+  // (Old rule compared a phone clock with the server clock and could let a stale
+  // cloud copy overwrite unsent scores.)
+  if(local && local.cloudDirty) return;
   // Another phone re-scored after we cleared — show it again
   if(clearedFixtureKeys[key] && remote && (remote.status==='submitted' || cardHasAnyScores(remote))){
     unmarkFixtureCleared(key);
@@ -3096,6 +3141,10 @@ window.addEventListener('online',()=>{
   Promise.all([flushLeagueSyncQueue(), flushSupabaseQueue()]).finally(render);
 });
 window.addEventListener('offline',render);
+// Retry on a timer and when the app comes back to the foreground: the final Submit is
+// often the last edit of the night, and on weak pub signal nothing else would retry it.
+setInterval(()=>{ if(!document.hidden && sbUi.pending) flushSupabaseQueue(); }, 30000);
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden && sbUi.pending) flushSupabaseQueue(); });
 window.addEventListener('beforeinstallprompt',e=>{ e.preventDefault(); ui.installEvt=e; if(ui.screen==='login') render(); });
 window.addEventListener('appinstalled',()=>{ ui.installEvt=null; render(); });
 
