@@ -35,7 +35,7 @@ After login, tap **Sync** in the top bar. That pushes pending **league** cards f
 
 **Quick Match / Cup** and **Quick game** try-outs stay on the phone and are never uploaded. If there is no signal, scores keep saving locally; tap **Sync** again when the phone is back online.
 
-Login short names (for example `COLT`, `FARM`) are stored in seed data with each PIN for reference; the UI uses the team dropdown + PIN.
+Login short names (for example `COLT`, `FARM`) are stored in seed data for reference. The UI uses the team dropdown + PIN. The PIN itself is checked by the league database, not by a list inside the app files. A phone that is already logged in can keep scoring with no signal.
 
 ## Quick game try-out
 

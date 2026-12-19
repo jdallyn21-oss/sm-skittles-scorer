@@ -9,7 +9,7 @@ Scorers never configure Supabase. They only enter a team PIN.
 | Vercel `config.js` inject | OK — URL + anon JWT present on skittlesscorer.vercel.app |
 | CORS | OK |
 | `skittles_pull` / `skittles_upsert_card` | Functions exist |
-| `skittles_verify_pin('0-1','7835')` (and all other seed PINs) | **`false`** → `teams` table empty / not seeded |
+| `skittles_verify_pin` for a seeded team (PIN from `seed_teams.sql`, Joe only) | **`false`** → `teams` table empty / not seeded |
 | `skittles_league_cards()` | **Missing** (PGRST202) |
 
 **Cloud sync cannot work until step 3 below is run.** App code and anon key are fine.
@@ -21,7 +21,7 @@ Scorers never configure Supabase. They only enter a team PIN.
 3. **Required now:** run `seed_teams.sql` (loads all 27 team PINs into `public.teams`).
 4. **For league site feed:** run `migrations/20260929120000_skittles_league_cards.sql` (adds PIN-free `skittles_league_cards()`).
 5. **Clear/reset from the app:** run `migrations/20261121190000_skittles_delete_card.sql` (adds PIN-gated `skittles_delete_card` so Clear this card removes the row from `match_cards` / league site).
-6. Verify in SQL: `select public.skittles_verify_pin('0-1','7835');` → should be `true`.
+6. Verify in SQL: `select public.skittles_verify_pin('<team_key>','<pin from seed_teams.sql>');` → should be `true`.
 7. Verify: `select public.skittles_league_cards();` → JSON array (may be empty until cards are scored).
 8. Vercel env already has `SUPABASE_URL` + `SUPABASE_ANON_KEY` (injected at deploy). No change needed unless the anon key was rotated.
 

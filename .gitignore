@@ -5,3 +5,6 @@ node_modules/
 .cache/
 package-lock.json
 .vercel
+
+# Admin SQL holds team PINs. Keep the file on disk for Joe; do not pack it into the published app.
+supabase/seed_teams.sql

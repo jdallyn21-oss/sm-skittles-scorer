@@ -2951,13 +2951,30 @@ function addPlayer(name){
   }
   pickPlayer(clean);
 }
-function tryLogin(){
+async function tryLogin(){
   if(!ui.teamSel){ ui.pinMsg='Choose your team first.'; ui.pin=''; render(); return; }
   if(ui.tries>=5){ ui.pinMsg='Too many wrong tries. Ask the league organiser to reset your PIN.'; ui.pin=''; render(); return; }
-  const cred=SEED.logins && SEED.logins[ui.teamSel];
-  if(cred && ui.pin===cred.pin){
+  const pin=ui.pin;
+  // PINs are checked by Supabase. They are not stored in the shipped app files.
+  if(!supabaseConfigured()){
+    ui.pin='';
+    ui.pinMsg='Can’t check the team PIN until this app is connected. Try again in a moment.';
+    render();
+    return;
+  }
+  ui.pinMsg='Checking PIN…';
+  render();
+  let ok=false;
+  try{
+    ok=await supabaseRpc('skittles_verify_pin',{p_team_key:ui.teamSel,p_pin:pin});
+  }catch(err){
+    ui.pin='';
+    ui.pinMsg='Could not check that PIN. Check the signal and try again.';
+    render();
+    return;
+  }
+  if(ok===true){
     const [d,n]=ui.teamSel.split('-').map(Number);
-    const pin=ui.pin;
     session={div:d,num:n,pin,teamKey:teamKey(d,n)};
     kvSave('session',session); requestPersist();
     ui.pin=''; ui.pinMsg=''; ui.tries=0; ui.msg=''; ui.screen='fixtures';
