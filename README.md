@@ -29,6 +29,12 @@ python3 -m http.server 43127
 
 Each team has its own 4-digit PIN (from the league team-logins list). On the login screen, pick the team, then enter that team’s PIN. Shared demo PIN `1234` is no longer accepted.
 
+## Sync (send league cards from this phone)
+
+After login, tap **Sync** in the top bar. That pushes pending **league** cards from this phone (and pulls shared team cards if phone sync is not ready yet). Players still only use the team PIN — no backend setup screens.
+
+**Quick Match / Cup** and **Quick game** try-outs stay on the phone and are never uploaded. If there is no signal, scores keep saving locally; tap **Sync** again when the phone is back online.
+
 Login short names (for example `COLT`, `FARM`) are stored in seed data with each PIN for reference; the UI uses the team dropdown + PIN.
 
 ## Quick game try-out

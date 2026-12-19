@@ -46,6 +46,9 @@ button{font:inherit;color:inherit;cursor:pointer}
 .pill{font-size:14px;font-weight:600;padding:5px 12px;border-radius:20px;background:rgba(244,239,226,.14);white-space:nowrap;border:0;color:inherit;font:inherit}
 button.pill.tool{cursor:pointer;border:1px solid rgba(244,239,226,.28);min-height:36px}
 button.pill.tool.on{background:rgba(176,141,79,.35);border-color:var(--brass)}
+button.pill.tool.sync{font-weight:700}
+button.pill.tool.sync.pending{background:rgba(176,141,79,.35);border-color:var(--brass)}
+button.pill.tool:disabled{opacity:.75;cursor:wait}
 .pill.off{background:var(--brass);color:#17130C}
 .wrap{max-width:560px;margin:0 auto;padding:18px 16px 60px}
 .wrap.wide{max-width:1000px}

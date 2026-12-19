@@ -142,7 +142,7 @@ const photoURLs = {};     // object URLs for the stored chalkboard photos
 const sigURLs = {};       // cardKey -> {home?, away?} object URLs for captain signatures
 let syncMeta = {day:'', count:0}; // daily league POST budget tracker
 let syncUi = {pending:0, lastOk:null, lastErr:null, flushing:false};
-let sbUi = {pending:0, lastOk:null, lastErr:null, flushing:false, pulling:false, ready:false, setupNeeded:false};
+let sbUi = {pending:0, lastOk:null, lastErr:null, flushing:false, pulling:false, ready:false, setupNeeded:false, syncing:false, note:''};
 /** Live/bundled league scorelines keyed by fixture card key `div-week-mi` → {h,a,source}. */
 let leaguePlayedCache = {};
 /** Fixtures Joe cleared — hide scorelines until they score again (survives seed/cache refresh). */
@@ -1444,7 +1444,85 @@ async function flushSupabaseQueue(){
     sbUi.flushing=false;
     await refreshSbPendingCount();
     // Refresh post-submit banner (Uploading… → Uploaded) and fixtures sync status
-    if(ui.screen==='card' || ui.screen==='fixtures') render();
+    if(!sbUi.syncing && (ui.screen==='card' || ui.screen==='fixtures')) render();
+  }
+}
+/** Re-queue league cards that still live only on this phone, so Sync can push them. */
+async function requeueUnsentLeagueCards(){
+  if(!supabaseEnabled()) return;
+  const keys=Object.keys(cards);
+  for(const key of keys){
+    const c=cards[key];
+    if(!shouldCloudSync(c)) continue;
+    const unsent=!!(c.cloudDirty || (c.status==='submitted' && !c.cloudUpdatedAt));
+    if(!unsent) continue;
+    if(!(cardHasAnyScores(c) || c.status==='submitted')) continue;
+    await queueSupabaseCardUpsert(key);
+  }
+}
+async function waitForSupabaseFlushIdle(){
+  const started=Date.now();
+  while(sbUi.flushing && Date.now()-started<25000){
+    await new Promise(r=>setTimeout(r,80));
+  }
+}
+/** Player Sync: push pending league cards. Quick Match / try-out never leave the phone. */
+async function syncPlayerCards(){
+  if(sbUi.syncing) return;
+  if(isTryoutSession()){
+    ui.msg='Quick game try-outs stay on this phone. Nothing is uploaded.';
+    render();
+    return;
+  }
+  if(!session || !session.pin){
+    ui.msg='Log in with your team PIN, then tap Sync to send league cards from this phone.';
+    render();
+    return;
+  }
+  if(!supabaseConfigured()){
+    ui.msg='League sync is not available on this install. Scores still save on this phone.';
+    render();
+    return;
+  }
+  if(navigator.onLine===false){
+    ui.msg='No signal. League cards stay on this phone — tap Sync again when you have signal.';
+    render();
+    return;
+  }
+  ui.msg='';
+  sbUi.syncing=true;
+  sbUi.note='';
+  render();
+  try{
+    if(sbUi.setupNeeded || !sbUi.ready){
+      const pulled=await pullSupabaseTeamData();
+      if(!pulled || !pulled.ok){
+        if(sbUi.setupNeeded){
+          ui.msg='Phone sync is not on yet. Ask the league organiser to finish setup, then log in again.';
+        }else{
+          ui.msg='Could not reach the league just now. Scores are still on this phone — tap Sync again when the signal is better.';
+        }
+        return;
+      }
+    }
+    await requeueUnsentLeagueCards();
+    await waitForSupabaseFlushIdle();
+    await flushSupabaseQueue();
+    await refreshSbPendingCount();
+    if(sbUi.setupNeeded){
+      ui.msg='Phone sync is not on yet. Ask the league organiser to finish setup, then log in again.';
+    }else if(sbUi.lastErr && sbUi.pending){
+      ui.msg='Some league cards are still on this phone ('+sbUi.lastErr+'). Tap Sync again when you have a better signal.';
+    }else if(sbUi.pending){
+      sbUi.note=sbUi.pending+' change'+(sbUi.pending===1?'':'s')+' still waiting to upload. Stay on this screen and tap Sync again in a moment.';
+    }else{
+      sbUi.note='League cards from this phone are uploaded.';
+    }
+  }catch(e){
+    ui.msg=(e&&e.message)?e.message:'Sync failed. Scores are still on this phone.';
+  }finally{
+    sbUi.syncing=false;
+    render();
   }
 }
 async function applyRemoteCard(row){
@@ -1516,16 +1594,19 @@ async function pullSupabaseTeamData(){
 }
 function cloudSyncStatusHtml(){
   if(!supabaseConfigured()||!session) return '';
-  if(sbUi.pulling) return `<div class="banner demo" role="status">Checking phone sync…</div>`;
+  if(sbUi.syncing||sbUi.pulling) return `<div class="banner demo" role="status">Sending league cards from this phone…</div>`;
   if(sbUi.setupNeeded){
     return `<div class="banner bad" role="status">Phone sync is not on yet — scores still save on this phone. Ask the league organiser to finish Supabase setup (team PIN list), then log in again.</div>`;
   }
+  if(sbUi.note){
+    return `<div class="banner ok" role="status">${esc(sbUi.note)}</div>`;
+  }
   if(sbUi.ready){
-    const pending=sbUi.pending?` · ${sbUi.pending} change${sbUi.pending===1?'':'s'} waiting to upload`:'';
-    return `<div class="banner ok" role="status">Phone sync is on${pending}. Other phones on this team see shared cards when online.</div>`;
+    const pending=sbUi.pending?` · ${sbUi.pending} change${sbUi.pending===1?'':'s'} waiting — tap Sync`:'';
+    return `<div class="banner ok" role="status">Phone sync is on${pending}. Other phones on this team see shared cards when this phone uploads.</div>`;
   }
   if(sbUi.lastErr){
-    return `<div class="banner bad" role="status">Phone sync hiccup: ${esc(sbUi.lastErr)}. Scoring still works on this phone.</div>`;
+    return `<div class="banner bad" role="status">Phone sync hiccup: ${esc(sbUi.lastErr)}. Scoring still works on this phone. Tap Sync to try again.</div>`;
   }
   return '';
 }
@@ -2071,10 +2152,16 @@ function mountSignaturePads(){
 /* ---------- views ---------- */
 function appBar(){
   const on=navigator.onLine!==false;
+  const busy=!!(sbUi.syncing||sbUi.flushing||sbUi.pulling);
+  const pending=sbUi.pending||0;
+  let syncLabel='Sync';
+  if(busy) syncLabel='Syncing…';
+  else if(pending) syncLabel='Sync ('+pending+')';
   const tools=`<div class="appbar-tools">
       ${ui.pcMode?`<button type="button" class="pill tool" data-a="pc-theme" title="Toggle light or dark for projector">${ui.pcTheme==='light'?'Light boxes':'Dark boxes'}</button>`:''}
       <button type="button" class="pill tool ${ui.pcMode?'on':''}" data-a="pc-mode" title="Laptop and projector layout">${ui.pcMode?'PC mode on':'PC / projector'}</button>
-      <span class="pill ${on?'':'off'}">${on?'Online':'No signal · saving on this phone'}</span>
+      ${on?'':`<span class="pill off">No signal · saving on this phone</span>`}
+      <button type="button" class="pill tool sync ${pending?'pending':''} ${busy?'on':''}" data-a="sync-now" ${busy?'disabled':''} title="Send league cards from this phone">${esc(syncLabel)}</button>
     </div>`;
   return `<header class="appbar"><h1>Skittles Scorer</h1>${tools}</header>`;
 }
@@ -2873,7 +2960,7 @@ function tryLogin(){
     const pin=ui.pin;
     session={div:d,num:n,pin,teamKey:teamKey(d,n)};
     kvSave('session',session); requestPersist();
-    ui.pin=''; ui.pinMsg=''; ui.tries=0; ui.screen='fixtures';
+    ui.pin=''; ui.pinMsg=''; ui.tries=0; ui.msg=''; ui.screen='fixtures';
     render(); window.scrollTo(0,0);
     loadNativeLeagueStats({quiet:true});
     // Pull shared team cards into IndexedDB so a new device sees prior matches
@@ -2913,22 +3000,23 @@ document.addEventListener('click',e=>{
     case 'main-source': {
       const c=curCard(); if(!c||c.status==='submitted') break;
       c.mainSource=!c.mainSource; persist(c.key); render(); break; }
+    case 'sync-now': syncPlayerCards(); break;
     case 'supabase-flush': if(!isAdminMode()) break; flushSupabaseQueue().then(()=>render()); break;
     case 'install': if(ui.installEvt){ ui.installEvt.prompt(); ui.installEvt.userChoice.finally(()=>{ ui.installEvt=null; render(); }); } break;
     case 'update': if(ui.updateReady&&ui.updateReady.waiting) ui.updateReady.waiting.postMessage('SKIP_WAITING'); break;
-    case 'logout': session=null; kvSave('session',null); sbUi.ready=false; sbUi.setupNeeded=false; sbUi.lastErr=null; ui.screen='login'; ui.teamSel=''; ui.entryPickKey=null; ui.qmSide='home'; ui.qmOpp=''; ui.qmMsg=''; ui.qmFormat='league'; ui.tgSlots=6; ui.tgRubs=2; ui.tgHome='Home'; ui.tgAway='Away'; ui.tgMsg=''; ui.leagueTab='table'; ui.leagueDiv=null; ui.leagueStats=null; ui.leagueStatsErr=''; ui.leagueStatsSource=''; render(); break;
+    case 'logout': session=null; kvSave('session',null); sbUi.ready=false; sbUi.setupNeeded=false; sbUi.lastErr=null; sbUi.note=''; sbUi.syncing=false; ui.msg=''; ui.screen='login'; ui.teamSel=''; ui.entryPickKey=null; ui.qmSide='home'; ui.qmOpp=''; ui.qmMsg=''; ui.qmFormat='league'; ui.tgSlots=6; ui.tgRubs=2; ui.tgHome='Home'; ui.tgAway='Away'; ui.tgMsg=''; ui.leagueTab='table'; ui.leagueDiv=null; ui.leagueStats=null; ui.leagueStatsErr=''; ui.leagueStatsSource=''; render(); break;
     case 'tryout':
       session={tryout:true};
       kvSave('session',session); requestPersist();
-      ui.pin=''; ui.pinMsg=''; ui.tgSlots=Math.max(2, Math.min(8, Number(ui.tgSlots)||6));
+      ui.pin=''; ui.pinMsg=''; ui.msg=''; ui.tgSlots=Math.max(2, Math.min(8, Number(ui.tgSlots)||6));
       ui.tgRubs=(ui.tgRubs===1)?1:2;
       ui.tgHome=ui.tgHome||'Home'; ui.tgAway=ui.tgAway||'Away'; ui.tgMsg='';
       ui.entryPickKey=null; ui.cardKey=null; ui.screen='fixtures';
       render(); window.scrollTo(0,0); break;
     case 'tryout-end':
-      session=null; kvSave('session',null);
+      session=null; kvSave('session',null); sbUi.note=''; sbUi.syncing=false;
       ui.sel=null; ui.sheet=null; ui.reorder=null; ui.reorderSel=null; ui.moveSheet=null; ui.entryPickKey=null; ui.cardKey=null;
-      ui.tgMsg=''; ui.screen='login'; render(); window.scrollTo(0,0); break;
+      ui.msg=''; ui.tgMsg=''; ui.screen='login'; render(); window.scrollTo(0,0); break;
     case 'tg-slots': {
       const n=+D.n;
       if(n>=2 && n<=8){ ui.tgSlots=n; ui.tgMsg=''; render(); }
